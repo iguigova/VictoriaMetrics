@@ -1,6 +1,7 @@
 package bytesutil
 
 import (
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,38 @@ type FastStringMatcher struct {
 
 	m sync.Map
 
+	// budget limits the memory occupied by m. Nil means no limit.
+	budget *MatchBudget
+
+	// sizeBytes is the part of the budget taken by m.
+	//
+	// It is allocated separately from FastStringMatcher, so it can be returned to the budget
+	// after FastStringMatcher is garbage collected.
+	sizeBytes *atomic.Int64
+
 	matchFunc func(s string) bool
+}
+
+// fsmEntrySize is the approximate memory needed for an entry at FastStringMatcher.m, excluding the string itself.
+const fsmEntrySize = 140
+
+// MatchBudget limits the memory occupied by the results cached in all the FastStringMatcher instances sharing it.
+//
+// Results aren't cached when the limit is reached.
+type MatchBudget struct {
+	sizeBytes       atomic.Int64
+	getMaxSizeBytes func() uint64
+}
+
+// NewMatchBudget returns MatchBudget limited by the value returned from getMaxSizeBytes.
+func NewMatchBudget(getMaxSizeBytes func() uint64) *MatchBudget {
+	return &MatchBudget{
+		getMaxSizeBytes: getMaxSizeBytes,
+	}
+}
+
+func (mb *MatchBudget) isExhausted() bool {
+	return mb.sizeBytes.Load() >= int64(mb.getMaxSizeBytes())
 }
 
 type fsmEntry struct {
@@ -34,6 +66,25 @@ func NewFastStringMatcher(matchFunc func(s string) bool) *FastStringMatcher {
 	}
 	fsm.lastCleanupTime.Store(fasttime.UnixTimestamp())
 	return fsm
+}
+
+// NewFastStringMatcherWithBudget is like NewFastStringMatcher, but stops caching new results when mb is exhausted.
+func NewFastStringMatcherWithBudget(matchFunc func(s string) bool, mb *MatchBudget) *FastStringMatcher {
+	fsm := NewFastStringMatcher(matchFunc)
+	fsm.budget = mb
+	fsm.sizeBytes = &atomic.Int64{}
+	runtime.AddCleanup(fsm, func(sizeBytes *atomic.Int64) {
+		mb.sizeBytes.Add(-sizeBytes.Load())
+	}, fsm.sizeBytes)
+	return fsm
+}
+
+func (fsm *FastStringMatcher) updateBudget(n int) {
+	if fsm.budget == nil {
+		return
+	}
+	fsm.sizeBytes.Add(int64(n))
+	fsm.budget.sizeBytes.Add(int64(n))
 }
 
 // Match applies matchFunc to s and returns the result.
@@ -56,6 +107,9 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	}
 	// Slow path - run matchFunc for s and store the result in the cache.
 	b := fsm.matchFunc(s)
+	if fsm.budget != nil && fsm.budget.isExhausted() {
+		return b
+	}
 	e := &fsmEntry{
 		ok: b,
 	}
@@ -65,7 +119,9 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	// This also protects from the case when s contains unsafe string, which points to a temporary byte slice.
 	// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3227
 	s = strings.Clone(s)
-	fsm.m.Store(s, e)
+	if _, loaded := fsm.m.LoadOrStore(s, e); !loaded {
+		fsm.updateBudget(fsmEntrySize + len(s))
+	}
 
 	if needCleanup(&fsm.lastCleanupTime, ct) {
 		// Perform a global cleanup for fsm.m by removing items, which weren't accessed during the last 5 minutes.
@@ -74,7 +130,9 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 		m.Range(func(k, v any) bool {
 			e := v.(*fsmEntry)
 			if e.lastAccessTime.Load() < deadline {
-				m.Delete(k)
+				if _, deleted := m.LoadAndDelete(k); deleted {
+					fsm.updateBudget(-(fsmEntrySize + len(k.(string))))
+				}
 			}
 			return true
 		})

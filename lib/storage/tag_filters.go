@@ -613,9 +613,9 @@ func getOptimizedReMatchFunc(reMatch func(b []byte) bool, expr string) (func(b [
 		logger.Panicf("BUG: unexpected error when parsing verified expr=%q: %s", expr, err)
 	}
 	// Prepare fast string matcher for reMatch.
-	fsm := bytesutil.NewFastStringMatcher(func(s string) bool {
+	fsm := bytesutil.NewFastStringMatcherWithBudget(func(s string) bool {
 		return reMatch(bytesutil.ToUnsafeBytes(s))
-	})
+	}, regexpMatchBudget)
 	reMatchFast := func(b []byte) bool {
 		return fsm.Match(bytesutil.ToUnsafeString(b))
 	}
@@ -867,6 +867,9 @@ var (
 
 var (
 	regexpCache = lrucache.NewCache(getMaxRegexpCacheSize)
+
+	// regexpMatchBudget limits the memory occupied by the match results of the regexps in the regexpCache.
+	regexpMatchBudget = bytesutil.NewMatchBudget(getMaxRegexpCacheSize)
 )
 
 type regexpCacheValue struct {
