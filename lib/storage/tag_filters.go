@@ -566,10 +566,21 @@ func getRegexpFromCache(expr string) (*regexpCacheValue, error) {
 	rcv.literalSuffix = literalSuffix
 	// heuristic for rcv in-memory size
 	rcv.sizeBytes = uint64(8*len(exprOrig) + len(literalSuffix))
+	if reCost == reMatchCost {
+		rcv.sizeBytes += maxMatchesPerRegexp * matchSizeBytes
+	}
 	regexpCache.PutEntry(exprOrig, &rcv)
 
 	return &rcv, nil
 }
+
+const (
+	// maxMatchesPerRegexp is the maximum number of match results cached per regexp.
+	maxMatchesPerRegexp = 10e3
+
+	// matchSizeBytes is the approximate memory needed for caching a match result for a short string.
+	matchSizeBytes = 150
+)
 
 func newMatchFuncForOrSuffixes(orValues []string) (reMatch func(b []byte) bool, reCost uint64) {
 	if len(orValues) == 1 {
@@ -613,9 +624,9 @@ func getOptimizedReMatchFunc(reMatch func(b []byte) bool, expr string) (func(b [
 		logger.Panicf("BUG: unexpected error when parsing verified expr=%q: %s", expr, err)
 	}
 	// Prepare fast string matcher for reMatch.
-	fsm := bytesutil.NewFastStringMatcher(func(s string) bool {
+	fsm := bytesutil.NewFastStringMatcherWithLimit(func(s string) bool {
 		return reMatch(bytesutil.ToUnsafeBytes(s))
-	})
+	}, maxMatchesPerRegexp)
 	reMatchFast := func(b []byte) bool {
 		return fsm.Match(bytesutil.ToUnsafeString(b))
 	}

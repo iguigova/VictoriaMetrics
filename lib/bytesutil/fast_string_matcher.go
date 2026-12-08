@@ -17,6 +17,12 @@ type FastStringMatcher struct {
 
 	m sync.Map
 
+	// entriesCount is the approximate number of entries in m.
+	entriesCount atomic.Int64
+
+	// maxEntries is the maximum number of entries in m. Zero means no limit.
+	maxEntries int64
+
 	matchFunc func(s string) bool
 }
 
@@ -33,6 +39,13 @@ func NewFastStringMatcher(matchFunc func(s string) bool) *FastStringMatcher {
 		matchFunc: matchFunc,
 	}
 	fsm.lastCleanupTime.Store(fasttime.UnixTimestamp())
+	return fsm
+}
+
+// NewFastStringMatcherWithLimit is like NewFastStringMatcher, but caches results for up to maxEntries strings.
+func NewFastStringMatcherWithLimit(matchFunc func(s string) bool, maxEntries int64) *FastStringMatcher {
+	fsm := NewFastStringMatcher(matchFunc)
+	fsm.maxEntries = maxEntries
 	return fsm
 }
 
@@ -56,6 +69,9 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	}
 	// Slow path - run matchFunc for s and store the result in the cache.
 	b := fsm.matchFunc(s)
+	if fsm.maxEntries > 0 && fsm.entriesCount.Load() >= fsm.maxEntries {
+		return b
+	}
 	e := &fsmEntry{
 		ok: b,
 	}
@@ -66,6 +82,7 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3227
 	s = strings.Clone(s)
 	fsm.m.Store(s, e)
+	fsm.entriesCount.Add(1)
 
 	if needCleanup(&fsm.lastCleanupTime, ct) {
 		// Perform a global cleanup for fsm.m by removing items, which weren't accessed during the last 5 minutes.
@@ -75,6 +92,7 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 			e := v.(*fsmEntry)
 			if e.lastAccessTime.Load() < deadline {
 				m.Delete(k)
+				fsm.entriesCount.Add(-1)
 			}
 			return true
 		})
