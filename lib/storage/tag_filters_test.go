@@ -16,7 +16,7 @@ func TestGetOptimizedReMatchFunc_MatchBudget(t *testing.T) {
 
 	f := func(maxSizeBytes uint64, callsExpected int) {
 		t.Helper()
-		regexpMatchBudget = bytesutil.NewMatchBudget(func() uint64 { return maxSizeBytes })
+		regexpMatchBudget = bytesutil.NewMatchBudget(func() uint64 { return maxSizeBytes }, func() {})
 		calls := 0
 		reMatch, _, _ := getOptimizedReMatchFunc(func(_ []byte) bool {
 			calls++

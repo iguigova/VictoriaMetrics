@@ -37,19 +37,45 @@ const fsmEntrySize = 140
 //
 // Results aren't cached when the limit is reached.
 type MatchBudget struct {
-	sizeBytes       atomic.Int64
+	sizeBytes atomic.Int64
+
+	// lastExhaustedTime is the timestamp in seconds for the last call to onExhausted.
+	lastExhaustedTime atomic.Uint64
+
 	getMaxSizeBytes func() uint64
+	onExhausted     func()
 }
 
 // NewMatchBudget returns MatchBudget limited by the value returned from getMaxSizeBytes.
-func NewMatchBudget(getMaxSizeBytes func() uint64) *MatchBudget {
+//
+// onExhausted is called at most once per second when a result cannot be cached because the limit is reached.
+// It may drop references to unneeded FastStringMatcher instances, so their memory is returned to the budget.
+func NewMatchBudget(getMaxSizeBytes func() uint64, onExhausted func()) *MatchBudget {
 	return &MatchBudget{
 		getMaxSizeBytes: getMaxSizeBytes,
+		onExhausted:     onExhausted,
 	}
 }
 
+// SizeBytes returns the approximate memory occupied by the cached results.
+func (mb *MatchBudget) SizeBytes() uint64 {
+	return uint64(mb.sizeBytes.Load())
+}
+
+// SizeMaxBytes returns the limit for the memory occupied by the cached results.
+func (mb *MatchBudget) SizeMaxBytes() uint64 {
+	return mb.getMaxSizeBytes()
+}
+
 func (mb *MatchBudget) isExhausted() bool {
-	return mb.sizeBytes.Load() >= int64(mb.getMaxSizeBytes())
+	return mb.SizeBytes() >= mb.SizeMaxBytes()
+}
+
+func (mb *MatchBudget) notifyExhausted(currentTime uint64) {
+	t := mb.lastExhaustedTime.Load()
+	if t != currentTime && mb.lastExhaustedTime.CompareAndSwap(t, currentTime) {
+		mb.onExhausted()
+	}
 }
 
 type fsmEntry struct {
@@ -112,6 +138,7 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 		fsm.cleanup(ct)
 	}
 	if fsm.budget != nil && fsm.budget.isExhausted() {
+		fsm.budget.notifyExhausted(ct)
 		return b
 	}
 	e := &fsmEntry{

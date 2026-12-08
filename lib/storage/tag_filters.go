@@ -522,6 +522,16 @@ func RegexpCacheMaxSizeBytes() uint64 {
 	return regexpCache.SizeMaxBytes()
 }
 
+// RegexpMatchesSizeBytes returns an approximate size in bytes for the cached match results of regexps for tag filters.
+func RegexpMatchesSizeBytes() uint64 {
+	return regexpMatchBudget.SizeBytes()
+}
+
+// RegexpMatchesMaxSizeBytes returns the maximum size in bytes for the cached match results of regexps for tag filters.
+func RegexpMatchesMaxSizeBytes() uint64 {
+	return regexpMatchBudget.SizeMaxBytes()
+}
+
 // RegexpCacheRequests returns the number of requests to regexp cache for tag filters.
 func RegexpCacheRequests() uint64 {
 	return regexpCache.Requests()
@@ -871,8 +881,15 @@ var (
 	// regexpMatchBudget limits the memory occupied by the match results cached for all the regexps.
 	//
 	// These results aren't counted in the regexpCache size.
-	regexpMatchBudget = bytesutil.NewMatchBudget(getMaxRegexpCacheSize)
+	regexpMatchBudget = bytesutil.NewMatchBudget(getMaxRegexpCacheSize, removeIdleRegexps)
 )
+
+// removeIdleRegexps frees up the space in regexpMatchBudget for the regexps, which are in use.
+func removeIdleRegexps() {
+	// Keep regexps used during the last minute, since they are likely to be used again
+	// by dashboards and alerting rules.
+	regexpCache.RemoveIdleEntries(60)
+}
 
 type regexpCacheValue struct {
 	orValues      []string

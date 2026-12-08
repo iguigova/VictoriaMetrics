@@ -121,7 +121,12 @@ func (c *Cache) cleaner() {
 func (c *Cache) cleanByTimeout() {
 	// Delete items accessed more than three minutes ago.
 	// This time should be enough for repeated queries.
-	lastAccessTime := fasttime.UnixTimestamp() - 3*60
+	c.RemoveIdleEntries(3 * 60)
+}
+
+// RemoveIdleEntries removes entries, which weren't accessed during the last idleSecs seconds.
+func (c *Cache) RemoveIdleEntries(idleSecs uint64) {
+	lastAccessTime := fasttime.UnixTimestamp() - idleSecs
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

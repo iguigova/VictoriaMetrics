@@ -120,6 +120,32 @@ func TestCache(t *testing.T) {
 	}
 }
 
+func TestCacheRemoveIdleEntries(t *testing.T) {
+	c := NewCache(func() uint64 { return 1024 })
+	defer c.MustStop()
+
+	var e testEntry
+	c.PutEntry("idle", &e)
+	c.m["idle"].lastAccessTime -= 100
+	c.PutEntry("used", &e)
+
+	c.RemoveIdleEntries(200)
+	if n := c.Len(); n != 2 {
+		t.Fatalf("unexpected number of entries; got %d; want 2", n)
+	}
+
+	c.RemoveIdleEntries(50)
+	if e1 := c.GetEntry("idle"); e1 != nil {
+		t.Fatalf("the idle entry must be removed")
+	}
+	if e1 := c.GetEntry("used"); e1 != &e {
+		t.Fatalf("the recently used entry must remain in the cache")
+	}
+	if n := c.SizeBytes(); n != uint64(len("used"))+e.SizeBytes() {
+		t.Fatalf("unexpected SizeBytes(); got %d; want %d", n, uint64(len("used"))+e.SizeBytes())
+	}
+}
+
 func TestCacheConcurrentAccess(_ *testing.T) {
 	const sizeMaxBytes = uint64(16 * 1024 * 1024)
 	getMaxSize := func() uint64 {

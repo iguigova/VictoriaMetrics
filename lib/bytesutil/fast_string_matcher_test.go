@@ -33,7 +33,7 @@ func TestFastStringMatcherWithBudget_Limit(t *testing.T) {
 	f := func(maxSizeBytes uint64, callsExpected int) {
 		t.Helper()
 		calls := 0
-		mb := NewMatchBudget(func() uint64 { return maxSizeBytes })
+		mb := newTestMatchBudget(maxSizeBytes)
 		fsm := NewFastStringMatcherWithBudget(func(s string) bool {
 			calls++
 			return s == "bar"
@@ -63,7 +63,7 @@ func TestFastStringMatcherWithBudget_Limit(t *testing.T) {
 }
 
 func TestFastStringMatcherWithBudget_Shared(t *testing.T) {
-	mb := NewMatchBudget(func() uint64 { return 1 })
+	mb := newTestMatchBudget(1)
 	newMatcher := func(calls *int) *FastStringMatcher {
 		return NewFastStringMatcherWithBudget(func(_ string) bool {
 			*calls++
@@ -89,7 +89,7 @@ func TestFastStringMatcherWithBudget_Shared(t *testing.T) {
 
 func TestFastStringMatcherWithBudget_Concurrent(t *testing.T) {
 	const entriesCount = 1000
-	mb := NewMatchBudget(func() uint64 { return 1 << 30 })
+	mb := newTestMatchBudget(1 << 30)
 	fsm := NewFastStringMatcherWithBudget(func(_ string) bool { return true }, mb)
 
 	var wg sync.WaitGroup
@@ -110,7 +110,7 @@ func TestFastStringMatcherWithBudget_Concurrent(t *testing.T) {
 }
 
 func TestFastStringMatcherWithBudget_CleanupWhenExhausted(t *testing.T) {
-	mb := NewMatchBudget(func() uint64 { return 1 })
+	mb := newTestMatchBudget(1)
 	fsm := NewFastStringMatcherWithBudget(func(_ string) bool { return true }, mb)
 	fsm.Match("expired")
 
@@ -137,7 +137,7 @@ func TestFastStringMatcherWithBudget_CleanupWhenExhausted(t *testing.T) {
 }
 
 func TestFastStringMatcherWithBudget_ReleaseOnGC(t *testing.T) {
-	mb := NewMatchBudget(func() uint64 { return 1 << 20 })
+	mb := newTestMatchBudget(1 << 20)
 	func() {
 		fsm := NewFastStringMatcherWithBudget(func(_ string) bool { return true }, mb)
 		fsm.Match("foo")
@@ -156,6 +156,54 @@ func TestFastStringMatcherWithBudget_ReleaseOnGC(t *testing.T) {
 		runtime.GC()
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestMatchBudget_OnExhausted(t *testing.T) {
+	f := func(maxSizeBytes uint64, callsExpected int) {
+		t.Helper()
+		calls := 0
+		mb := NewMatchBudget(func() uint64 { return maxSizeBytes }, func() { calls++ })
+		fsm := NewFastStringMatcherWithBudget(func(_ string) bool { return true }, mb)
+		fsm.Match("foo")
+		if calls != callsExpected {
+			t.Fatalf("unexpected number of onExhausted calls at maxSizeBytes=%d; got %d; want %d", maxSizeBytes, calls, callsExpected)
+		}
+	}
+
+	// the limit isn't reached
+	f(1, 0)
+	// the limit is reached
+	f(0, 1)
+
+	// onExhausted is called once per second
+	calls := 0
+	mb := NewMatchBudget(func() uint64 { return 0 }, func() { calls++ })
+	mb.notifyExhausted(123)
+	mb.notifyExhausted(123)
+	if calls != 1 {
+		t.Fatalf("unexpected number of onExhausted calls during the same second; got %d; want 1", calls)
+	}
+	mb.notifyExhausted(124)
+	if calls != 2 {
+		t.Fatalf("unexpected number of onExhausted calls at the next second; got %d; want 2", calls)
+	}
+}
+
+func TestMatchBudget_Size(t *testing.T) {
+	mb := newTestMatchBudget(1234)
+	fsm := NewFastStringMatcherWithBudget(func(_ string) bool { return true }, mb)
+	fsm.Match("foo")
+	if n := mb.SizeBytes(); n != fsmEntrySize+3 {
+		t.Fatalf("unexpected SizeBytes(); got %d; want %d", n, fsmEntrySize+3)
+	}
+	if n := mb.SizeMaxBytes(); n != 1234 {
+		t.Fatalf("unexpected SizeMaxBytes(); got %d; want 1234", n)
+	}
+	runtime.KeepAlive(fsm)
+}
+
+func newTestMatchBudget(maxSizeBytes uint64) *MatchBudget {
+	return NewMatchBudget(func() uint64 { return maxSizeBytes }, func() {})
 }
 
 func TestNeedCleanup(t *testing.T) {
