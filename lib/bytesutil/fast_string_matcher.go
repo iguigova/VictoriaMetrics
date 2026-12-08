@@ -107,6 +107,10 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	}
 	// Slow path - run matchFunc for s and store the result in the cache.
 	b := fsm.matchFunc(s)
+	if needCleanup(&fsm.lastCleanupTime, ct) {
+		// Clean up before checking the budget, since this may free up space in it.
+		fsm.cleanup(ct)
+	}
 	if fsm.budget != nil && fsm.budget.isExhausted() {
 		return b
 	}
@@ -123,22 +127,22 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 		fsm.updateBudget(fsmEntrySize + len(s))
 	}
 
-	if needCleanup(&fsm.lastCleanupTime, ct) {
-		// Perform a global cleanup for fsm.m by removing items, which weren't accessed during the last 5 minutes.
-		m := &fsm.m
-		deadline := ct - uint64(cacheExpireDuration.Seconds())
-		m.Range(func(k, v any) bool {
-			e := v.(*fsmEntry)
-			if e.lastAccessTime.Load() < deadline {
-				if _, deleted := m.LoadAndDelete(k); deleted {
-					fsm.updateBudget(-(fsmEntrySize + len(k.(string))))
-				}
-			}
-			return true
-		})
-	}
-
 	return b
+}
+
+// cleanup removes items from fsm.m, which weren't accessed during the last cacheExpireDuration.
+func (fsm *FastStringMatcher) cleanup(currentTime uint64) {
+	m := &fsm.m
+	deadline := currentTime - uint64(cacheExpireDuration.Seconds())
+	m.Range(func(k, v any) bool {
+		e := v.(*fsmEntry)
+		if e.lastAccessTime.Load() < deadline {
+			if _, deleted := m.LoadAndDelete(k); deleted {
+				fsm.updateBudget(-(fsmEntrySize + len(k.(string))))
+			}
+		}
+		return true
+	})
 }
 
 func needCleanup(lastCleanupTime *atomic.Uint64, currentTime uint64) bool {

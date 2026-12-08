@@ -4,7 +4,39 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
 )
+
+func TestGetOptimizedReMatchFunc_MatchBudget(t *testing.T) {
+	budgetOrig := regexpMatchBudget
+	defer func() {
+		regexpMatchBudget = budgetOrig
+	}()
+
+	f := func(maxSizeBytes uint64, callsExpected int) {
+		t.Helper()
+		regexpMatchBudget = bytesutil.NewMatchBudget(func() uint64 { return maxSizeBytes })
+		calls := 0
+		reMatch, _, _ := getOptimizedReMatchFunc(func(_ []byte) bool {
+			calls++
+			return true
+		}, "(?i)foo")
+		for range 3 {
+			if !reMatch([]byte("FOO")) {
+				t.Fatalf("unexpected mismatch at maxSizeBytes=%d", maxSizeBytes)
+			}
+		}
+		if calls != callsExpected {
+			t.Fatalf("unexpected number of reMatch calls at maxSizeBytes=%d; got %d; want %d", maxSizeBytes, calls, callsExpected)
+		}
+	}
+
+	// match results aren't cached without the budget
+	f(0, 3)
+	// match results are cached when there is enough budget
+	f(1<<20, 1)
+}
 
 func TestConvertToCompositeTagFilters(t *testing.T) {
 	f := func(tfs []TagFilter, resultExpected [][]TagFilter) {

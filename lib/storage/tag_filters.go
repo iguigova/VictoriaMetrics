@@ -868,7 +868,9 @@ var (
 var (
 	regexpCache = lrucache.NewCache(getMaxRegexpCacheSize)
 
-	// regexpMatchBudget limits the memory occupied by the match results of the regexps in the regexpCache.
+	// regexpMatchBudget limits the memory occupied by the match results cached for all the regexps.
+	//
+	// These results aren't counted in the regexpCache size.
 	regexpMatchBudget = bytesutil.NewMatchBudget(getMaxRegexpCacheSize)
 )
 
