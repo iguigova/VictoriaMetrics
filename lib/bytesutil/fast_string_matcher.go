@@ -17,7 +17,30 @@ type FastStringMatcher struct {
 
 	m sync.Map
 
+	// onGrow is called with the approximate number of bytes added to m. It may be nil.
+	onGrow func(n uint64)
+
+	// pendingBytes is the number of bytes added to m, which weren't passed to onGrow yet.
+	pendingBytes atomic.Uint64
+
 	matchFunc func(s string) bool
+}
+
+const (
+	// fsmEntrySize is the approximate memory needed for an entry at FastStringMatcher.m, excluding the string itself.
+	fsmEntrySize = 140
+
+	// fsmGrowStep reduces the frequency of FastStringMatcher.onGrow calls.
+	fsmGrowStep = 64 * 1024
+)
+
+func (fsm *FastStringMatcher) grow(n int) {
+	if fsm.onGrow == nil || fsm.pendingBytes.Add(uint64(n)) < fsmGrowStep {
+		return
+	}
+	if pending := fsm.pendingBytes.Swap(0); pending > 0 {
+		fsm.onGrow(pending)
+	}
 }
 
 type fsmEntry struct {
@@ -33,6 +56,13 @@ func NewFastStringMatcher(matchFunc func(s string) bool) *FastStringMatcher {
 		matchFunc: matchFunc,
 	}
 	fsm.lastCleanupTime.Store(fasttime.UnixTimestamp())
+	return fsm
+}
+
+// NewFastStringMatcherWithOnGrow is like NewFastStringMatcher, but calls onGrow as the memory taken by cached results grows.
+func NewFastStringMatcherWithOnGrow(matchFunc func(s string) bool, onGrow func(n uint64)) *FastStringMatcher {
+	fsm := NewFastStringMatcher(matchFunc)
+	fsm.onGrow = onGrow
 	return fsm
 }
 
@@ -66,6 +96,7 @@ func (fsm *FastStringMatcher) Match(s string) bool {
 	// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3227
 	s = strings.Clone(s)
 	fsm.m.Store(s, e)
+	fsm.grow(fsmEntrySize + len(s))
 
 	if needCleanup(&fsm.lastCleanupTime, ct) {
 		// Perform a global cleanup for fsm.m by removing items, which weren't accessed during the last 5 minutes.

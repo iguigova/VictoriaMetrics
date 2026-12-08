@@ -64,6 +64,9 @@ type cacheEntry struct {
 
 	// e contains the cached entry.
 	e Entry
+
+	// sizeBytes is the size of the entry accounted in Cache.sizeBytes.
+	sizeBytes uint64
 }
 
 // NewCache creates new cache.
@@ -166,10 +169,31 @@ func (c *Cache) PutEntry(k string, e Entry) {
 		lastAccessTime: fasttime.UnixTimestamp(),
 		k:              k,
 		e:              e,
+		sizeBytes:      uint64(len(k)) + e.SizeBytes(),
 	}
 	heap.Push(&c.lah, ce)
 	c.m[k] = ce
-	c.updateSizeBytes(uint64(len(k)) + e.SizeBytes())
+	c.updateSizeBytes(ce.sizeBytes)
+	c.removeExcessItems()
+}
+
+// GrowEntry increases the size of the Entry e stored under the given key k by n bytes.
+//
+// It does nothing if c doesn't contain e.
+func (c *Cache) GrowEntry(k string, e Entry, n uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	ce := c.m[k]
+	if ce == nil || ce.e != e {
+		return
+	}
+	ce.sizeBytes += n
+	c.updateSizeBytes(n)
+	c.removeExcessItems()
+}
+
+func (c *Cache) removeExcessItems() {
 	maxSizeBytes := c.getMaxSizeBytes()
 	for c.SizeBytes() > maxSizeBytes && len(c.lah) > 0 {
 		c.removeLeastRecentlyAccessedItem()
@@ -178,7 +202,7 @@ func (c *Cache) PutEntry(k string, e Entry) {
 
 func (c *Cache) removeLeastRecentlyAccessedItem() {
 	ce := c.lah[0]
-	c.updateSizeBytes(-(uint64(len(ce.k)) + ce.e.SizeBytes()))
+	c.updateSizeBytes(-ce.sizeBytes)
 	delete(c.m, ce.k)
 	heap.Pop(&c.lah)
 }

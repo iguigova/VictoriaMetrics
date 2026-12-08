@@ -552,14 +552,17 @@ func getRegexpFromCache(expr string) (*regexpCacheValue, error) {
 	var reMatch func(b []byte) bool
 	var reCost uint64
 	var literalSuffix string
+	var rcv regexpCacheValue
 	if len(orValues) > 0 {
 		reMatch, reCost = newMatchFuncForOrSuffixes(orValues)
 	} else {
-		reMatch, literalSuffix, reCost = getOptimizedReMatchFunc(re.Match, sExpr)
+		onGrow := func(n uint64) {
+			regexpCache.GrowEntry(exprOrig, &rcv, n)
+		}
+		reMatch, literalSuffix, reCost = getOptimizedReMatchFuncWithOnGrow(re.Match, sExpr, onGrow)
 	}
 
 	// Put the reMatch in the cache.
-	var rcv regexpCacheValue
 	rcv.orValues = orValues
 	rcv.reMatch = reMatch
 	rcv.reCost = reCost
@@ -608,14 +611,18 @@ func newMatchFuncForOrSuffixes(orValues []string) (reMatch func(b []byte) bool, 
 //
 // It also returns literal suffix from the expr.
 func getOptimizedReMatchFunc(reMatch func(b []byte) bool, expr string) (func(b []byte) bool, string, uint64) {
+	return getOptimizedReMatchFuncWithOnGrow(reMatch, expr, nil)
+}
+
+func getOptimizedReMatchFuncWithOnGrow(reMatch func(b []byte) bool, expr string, onGrow func(n uint64)) (func(b []byte) bool, string, uint64) {
 	sre, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		logger.Panicf("BUG: unexpected error when parsing verified expr=%q: %s", expr, err)
 	}
 	// Prepare fast string matcher for reMatch.
-	fsm := bytesutil.NewFastStringMatcher(func(s string) bool {
+	fsm := bytesutil.NewFastStringMatcherWithOnGrow(func(s string) bool {
 		return reMatch(bytesutil.ToUnsafeBytes(s))
-	})
+	}, onGrow)
 	reMatchFast := func(b []byte) bool {
 		return fsm.Match(bytesutil.ToUnsafeString(b))
 	}
