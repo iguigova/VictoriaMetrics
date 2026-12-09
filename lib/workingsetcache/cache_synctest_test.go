@@ -866,3 +866,182 @@ func removeAll(t *testing.T) {
 		_ = os.RemoveAll(t.Name())
 	}
 }
+
+func TestCacheReturnToSplit(t *testing.T) {
+	f := func(t *testing.T, returnToSplit bool, wantMode uint32) {
+		t.Helper()
+		setFlag(t, cacheReturnToSplit, returnToSplit)
+		synctest.Test(t, func(t *testing.T) {
+			c := newWithExpire(testCacheSize, testExpire)
+			defer c.Stop()
+			switchToWholeMode(t, c)
+
+			// Each sleep passes exactly one expiry tick, since the ticker's
+			// period is testExpire plus a jitter below testJitter.
+			//
+			// The first tick in modeWhole records SetCalls, and a tick after a
+			// period that set more than 90% of a split half keeps modeWhole.
+			time.Sleep(testExpire + testJitter)
+			synctest.Wait()
+			assertMode(t, c, modeWhole)
+			fillTestCache(c)
+			key, value := []byte("key1"), []byte("value1")
+			c.Set(key, value)
+			time.Sleep(testExpire + testJitter)
+			synctest.Wait()
+			assertMode(t, c, modeWhole)
+
+			// A tick after a quiet period returns to modeSplit, if enabled.
+			var before fastcache.Stats
+			c.UpdateStats(&before)
+			time.Sleep(testExpire + testJitter)
+			synctest.Wait()
+			assertMode(t, c, wantMode)
+			if wantMode == modeWhole {
+				return
+			}
+			assertStats(t, c, before)
+			assertHalvesMaxSize(t, c, testCacheSize, testCacheSize/2)
+
+			// An entry of the whole cache is copied to curr when read.
+			if got := c.Get(nil, key); string(got) != string(value) {
+				t.Fatalf("Get(%q) after the return to modeSplit = %q; want %q", key, got, value)
+			}
+			if got := c.curr.Load().Get(nil, key); string(got) != string(value) {
+				t.Fatalf("curr.Get(%q) after Get = %q; want %q", key, got, value)
+			}
+
+			// The next rotation drops the whole cache instead of reusing it as curr.
+			time.Sleep(testExpire + testJitter)
+			synctest.Wait()
+			assertMode(t, c, modeSplit)
+			assertHalvesMaxSize(t, c, testCacheSize/2, testCacheSize/2)
+		})
+	}
+
+	t.Run("enabled", func(t *testing.T) { f(t, true, modeSplit) })
+	t.Run("disabled", func(t *testing.T) { f(t, false, modeWhole) })
+}
+
+func TestCacheRotateOnFill(t *testing.T) {
+	f := func(t *testing.T, rotateOnFill bool, wantMode uint32) {
+		t.Helper()
+		setFlag(t, cacheRotateOnFill, rotateOnFill)
+		synctest.Test(t, func(t *testing.T) {
+			c := newWithExpire(testCacheSize, testExpire)
+			defer c.Stop()
+
+			// Less than 90% of curr keeps it as curr.
+			key, value := []byte("key1"), []byte("value1")
+			c.Set(key, value)
+			time.Sleep(testSizeCheckInterval)
+			synctest.Wait()
+			assertMode(t, c, modeSplit)
+			if got := c.curr.Load().Get(nil, key); string(got) != string(value) {
+				t.Fatalf("curr.Get(%q) before curr fills = %q; want %q", key, got, value)
+			}
+
+			// A full curr rotates, if enabled, instead of switching to modeWhole.
+			fillTestCache(c)
+			time.Sleep(testSizeCheckInterval)
+			synctest.Wait()
+			assertMode(t, c, wantMode)
+			if wantMode != modeSplit {
+				return
+			}
+			assertHalvesMaxSize(t, c, testCacheSize/2, testCacheSize/2)
+			var cs fastcache.Stats
+			c.curr.Load().UpdateStats(&cs)
+			if cs.EntriesCount != 0 {
+				t.Fatalf("curr holds %d entries after the rotation; want 0", cs.EntriesCount)
+			}
+		})
+	}
+
+	t.Run("enabled", func(t *testing.T) { f(t, true, modeSplit) })
+	t.Run("disabled", func(t *testing.T) { f(t, false, modeSwitching) })
+}
+
+func TestLoadSplit(t *testing.T) {
+	f := func(t *testing.T, loadSplit bool, wantMode uint32, wantPrevMaxSize, wantCurrMaxSize uint64) {
+		t.Helper()
+		setFlag(t, cacheLoadSplit, loadSplit)
+		defer removeAll(t)
+		synctest.Test(t, func(t *testing.T) {
+			fs.MustRemoveDir(t.Name())
+			key, value := []byte("key1"), []byte("value1")
+			saved := newCacheInternal(newWithAutoCleanup(testCacheSize), newWithAutoCleanup(1024), modeWhole, testCacheSize, testExpire)
+			saved.Set(key, value)
+			saved.MustSave(t.Name())
+			saved.Stop()
+
+			c := loadWithExpire(t.Name(), testCacheSize, testExpire)
+			defer c.Stop()
+			assertMode(t, c, wantMode)
+			assertHalvesMaxSize(t, c, wantPrevMaxSize, wantCurrMaxSize)
+			if got := c.Get(nil, key); string(got) != string(value) {
+				t.Fatalf("Get(%q) after Load = %q; want %q", key, got, value)
+			}
+		})
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		f(t, true, modeSplit, testCacheSize, testCacheSize/2)
+	})
+	t.Run("disabled", func(t *testing.T) {
+		f(t, false, modeWhole, testMinCacheSize, testCacheSize)
+	})
+}
+
+const (
+	testCacheSize = 256 * 1024 * 1024
+	// fastcache.chunkSize * fastcache.bucketsCount
+	testMinCacheSize = 64 * 1024 * 512
+	testExpire       = 30 * time.Minute
+	// the expiry ticker's jitter is at most 10s
+	testJitter = 10 * time.Second
+	// the size check interval is ~1500ms with 10% jitter
+	testSizeCheckInterval = 2 * time.Second
+)
+
+// setFlag sets a boolean flag for the test and restores it after.
+func setFlag(t *testing.T, flag *bool, value bool) {
+	t.Helper()
+	old := *flag
+	*flag = value
+	t.Cleanup(func() { *flag = old })
+}
+
+// fillTestCache sets more entries than a cache of testCacheSize holds.
+func fillTestCache(c *Cache) {
+	key := make([]byte, 8096)
+	value := make([]byte, 12096)
+	for i := range 12096 {
+		k := append(key[:len(key):len(key)], fmt.Sprintf("idx_%d", i)...)
+		c.Set(k, value)
+	}
+}
+
+func switchToWholeMode(t *testing.T, c *Cache) {
+	t.Helper()
+	fillTestCache(c)
+	time.Sleep(testSizeCheckInterval)
+	synctest.Wait()
+	assertMode(t, c, modeSwitching)
+	fillTestCache(c)
+	time.Sleep(testSizeCheckInterval)
+	synctest.Wait()
+	assertMode(t, c, modeWhole)
+}
+
+func assertHalvesMaxSize(t *testing.T, c *Cache, wantPrev, wantCurr uint64) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got := maxBytesSize(c.prev.Load()); got != wantPrev {
+		t.Fatalf("prev MaxBytesSize = %d; want %d", got, wantPrev)
+	}
+	if got := maxBytesSize(c.curr.Load()); got != wantCurr {
+		t.Fatalf("curr MaxBytesSize = %d; want %d", got, wantCurr)
+	}
+}

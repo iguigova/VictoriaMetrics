@@ -21,6 +21,13 @@ var (
 		"becomes lower than this value. Higher values reduce memory usage at the cost of higher CPU usage. See also -cacheExpireDuration")
 	cacheExpireDuration = flag.Duration("cacheExpireDuration", 30*time.Minute, "Items are removed from in-memory caches after they aren't accessed for this duration. "+
 		"Lower values may reduce memory usage at the cost of higher CPU usage. See also -prevCacheRemovalPercent")
+	cacheReturnToSplit = flag.Bool("cacheReturnToSplit", false, "Whether a cache in whole mode returns to split mode at an expiry tick "+
+		"when the entries set since the previous tick would fill less than 90% of a split half. The whole cache becomes the previous half")
+	cacheRotateOnFill = flag.Bool("cacheRotateOnFill", false, "Whether a cache in split mode rotates its halves when the current half is 90% full, "+
+		"instead of switching to whole mode")
+	cacheLoadSplit         = flag.Bool("cacheLoadSplit", false, "Whether a cache saved in whole mode loads in split mode, as the previous half, instead of in whole mode")
+	cacheReleaseFreeChunks = flag.Bool("cacheReleaseFreeChunks", false, "Whether memory freed by resetting a cache is returned to the OS. "+
+		"It applies to every fastcache in the process")
 )
 
 // Cache modes.
@@ -67,6 +74,11 @@ type Cache struct {
 	// mu serializes access to curr, prev and mode
 	mu sync.Mutex
 
+	// wholeAtTick and setCallsAtTick are curr and its SetCalls at the previous
+	// expiry tick in modeWhole, for -cacheReturnToSplit.
+	wholeAtTick    *fastcache.Cache
+	setCallsAtTick uint64
+
 	// wg and stopCh are used for graceful shutdown of background watchers.
 	wg     sync.WaitGroup
 	stopCh chan struct{}
@@ -101,6 +113,10 @@ func loadWithExpire(filePath string, maxBytes int, expireDuration time.Duration)
 
 	// Try loading the cache in modeWhole
 	curr, err := fastcache.LoadFromFileMaxBytes(filePath, maxBytes)
+	if err == nil && *cacheLoadSplit {
+		logger.Infof("loaded cache at %s in modeSplit as the previous half, with maxSize %d bytes", filePath, maxBytes)
+		return newCacheInternal(newWithAutoCleanup(maxBytes/2), curr, modeSplit, maxBytes, expireDuration)
+	}
 	if err == nil {
 		// Successfully loaded the cache in modeWhole
 		logger.Infof("loaded cache at %s in modeWhole with maxSize %d bytes", filePath, maxBytes)
@@ -151,6 +167,8 @@ func newWithExpire(maxBytes int, expireDuration time.Duration) *Cache {
 }
 
 func newCacheInternal(curr, prev *fastcache.Cache, mode, maxBytes int, expireDuration time.Duration) *Cache {
+	fastcache.SetReleaseFreeChunks(*cacheReleaseFreeChunks)
+
 	var c Cache
 	c.maxBytes = maxBytes
 	c.curr.Store(curr)
@@ -184,24 +202,83 @@ func (c *Cache) expirationWatcher(expireDuration time.Duration) {
 		}
 
 		c.mu.Lock()
-
-		if c.mode.Load() != modeSplit {
-			// Do nothing in non-split mode.
-			c.mu.Unlock()
-			continue
+		switch c.mode.Load() {
+		case modeSplit:
+			c.rotateLocked()
+		case modeWhole:
+			if *cacheReturnToSplit {
+				c.returnToSplitIfQuietLocked()
+			}
 		}
-
-		// Reset prev cache and swap it with the curr cache.
-		prev := c.prev.Load()
-		curr := c.curr.Load()
-		c.updateCacheStatsHistoryBeforeRotationLocked(prev, curr)
-		c.storeCurrStatsBeforeRotationLocked(curr)
-		c.prev.Store(curr)
-		prev.Reset()
-		c.curr.Store(prev)
-
 		c.mu.Unlock()
 	}
+}
+
+// rotateLocked resets prev and swaps it with curr.
+//
+// A prev bigger than curr, which a whole cache moved to prev is, is dropped
+// rather than reused as curr, so curr stays a split half.
+func (c *Cache) rotateLocked() {
+	prev := c.prev.Load()
+	curr := c.curr.Load()
+	c.updateCacheStatsHistoryBeforeRotationLocked(prev, curr)
+	c.storeCurrStatsBeforeRotationLocked(curr)
+	c.prev.Store(curr)
+	prev.Reset()
+	if maxBytesSize(prev) > maxBytesSize(curr) {
+		prev = newWithAutoCleanup(c.maxBytes / 2)
+	}
+	c.curr.Store(prev)
+}
+
+func maxBytesSize(fc *fastcache.Cache) uint64 {
+	var cs fastcache.Stats
+	fc.UpdateStats(&cs)
+	return cs.MaxBytesSize
+}
+
+// returnToSplitIfQuietLocked returns to modeSplit when the entries set since
+// the previous expiry tick would fill less than the 90% of a split half that
+// switches it to modeWhole.
+//
+// The first tick after curr changes only records its SetCalls.
+func (c *Cache) returnToSplitIfQuietLocked() {
+	curr := c.curr.Load()
+	var cs fastcache.Stats
+	curr.UpdateStats(&cs)
+	sets := cs.SetCalls - c.setCallsAtTick
+	seen := curr == c.wholeAtTick
+	c.wholeAtTick, c.setCallsAtTick = curr, cs.SetCalls
+	if !seen || cs.EntriesCount == 0 {
+		return
+	}
+	setBytes := sets * (cs.BytesSize / cs.EntriesCount)
+	if setBytes >= uint64(0.9*float64(c.maxBytes/2)) {
+		return
+	}
+	c.returnToSplitLocked(curr)
+}
+
+// returnToSplitLocked makes the whole cache prev and a new split half curr.
+//
+// The whole cache's calls move to csHistory, as curr's do at a rotation. Its
+// misses stay counted, as prev's in modeSplit instead of curr's in modeWhole.
+func (c *Cache) returnToSplitLocked(whole *fastcache.Cache) {
+	var cs fastcache.Stats
+	whole.UpdateStats(&cs)
+	csHistory := &c.csHistory
+	atomic.AddUint64(&csHistory.GetCalls, cs.GetCalls)
+	atomic.AddUint64(&csHistory.SetCalls, cs.SetCalls)
+	atomic.AddUint64(&csHistory.Collisions, cs.Collisions)
+	atomic.AddUint64(&csHistory.Corruptions, cs.Corruptions)
+	c.storeCurrStatsBeforeRotationLocked(whole)
+
+	unused := c.prev.Load()
+	c.prev.Store(whole)
+	c.curr.Store(newWithAutoCleanup(c.maxBytes / 2))
+	c.mode.Store(modeSplit)
+	c.wholeAtTick = nil
+	unused.Reset()
 }
 
 func (c *Cache) prevCacheWatcher() {
@@ -291,7 +368,11 @@ func (c *Cache) cacheSizeWatcher() {
 		curr := c.curr.Load()
 		curr.UpdateStats(&cs)
 		if cs.BytesSize >= uint64(0.9*float64(cs.MaxBytesSize)) {
-			c.transitIntoWholeModeLocked(cs.MaxBytesSize, t)
+			if *cacheRotateOnFill {
+				c.rotateLocked()
+			} else {
+				c.transitIntoWholeModeLocked(cs.MaxBytesSize, t)
+			}
 		}
 
 		c.mu.Unlock()
