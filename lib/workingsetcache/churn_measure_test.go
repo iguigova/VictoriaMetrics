@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -46,6 +48,8 @@ type periodResult struct {
 	hotMisses int
 	mode      uint64
 	bytesSize uint64
+	heapInuse uint64
+	rss       uint64
 }
 
 func TestChurnMeasure(t *testing.T) {
@@ -153,16 +157,16 @@ type workload struct {
 
 func newWorkload(sc scenario, c *Cache) *workload {
 	hotKeys := uint64(sc.hot * measureMaxBytes / measureEntryLen)
-	newPerPeriod := sc.churn * measureMaxBytes / measureEntryLen
-	return &workload{
+	w := &workload{
 		c:          c,
 		rng:        rand.New(rand.NewPCG(sc.seed, 0)),
 		hotKeys:    hotKeys,
 		hotPerStep: int(hotKeys) * sc.reads / stepsPerPeriod,
-		newPerStep: int(newPerPeriod) / stepsPerPeriod,
 		key:        make([]byte, measureKeyLen),
 		value:      make([]byte, measureValueLen),
 	}
+	w.setChurn(sc.churn)
+	return w
 }
 
 func runScenario(sc scenario) []periodResult {
@@ -193,6 +197,8 @@ func (w *workload) runPeriod() periodResult {
 	pr.hotGets = w.hotPerStep * stepsPerPeriod
 	pr.mode = w.c.Mode()
 	pr.bytesSize = cacheBytes(w.c)
+	pr.heapInuse = heapInuse()
+	pr.rss = processRSS()
 	return pr
 }
 
@@ -218,6 +224,10 @@ func (w *workload) writeNew() {
 	}
 }
 
+func (w *workload) setChurn(churn float64) {
+	w.newPerStep = int(churn*measureMaxBytes/measureEntryLen) / stepsPerPeriod
+}
+
 func (w *workload) keyFor(kind byte, i uint64) []byte {
 	w.key[0] = kind
 	binary.BigEndian.PutUint64(w.key[1:], i)
@@ -230,11 +240,97 @@ func cacheBytes(c *Cache) uint64 {
 	return cs.BytesSize
 }
 
+// heapInuse is the Go heap in use after a collection; fastcache chunks live
+// outside it, in mmapped memory.
+func heapInuse() uint64 {
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapInuse
+}
+
+// processRSS is the process's resident memory, read from /proc/self/status.
+func processRSS() uint64 {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		panic(fmt.Sprintf("cannot read /proc/self/status: %s", err))
+	}
+	for line := range strings.Lines(string(data)) {
+		kb, ok := strings.CutPrefix(line, "VmRSS:")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(kb), " kB"), 10, 64)
+		if err != nil {
+			panic(fmt.Sprintf("cannot parse VmRSS line %q: %s", line, err))
+		}
+		return n * 1024
+	}
+	panic("no VmRSS line in /proc/self/status")
+}
+
 func reportScenario(sc scenario, results []periodResult) {
 	for i, pr := range results {
 		missRate := float64(pr.hotMisses) / float64(pr.hotGets)
 		fmt.Printf("RESULT,%s,%.2f,%.2f,%d,%d,%d,%d,%d,%.6f,%d,%d\n",
 			sc.mode, sc.hot, sc.churn, sc.reads, sc.seed, i+1,
 			pr.hotGets, pr.hotMisses, missRate, pr.mode, pr.bytesSize>>20)
+	}
+}
+
+// The spike measurement follows the issue's scenario: a quiet period, one
+// period of churn, then quiet periods, reporting memory beside the miss rate.
+
+// spikeSchedule is the churn of each period for a spike of the given size.
+func spikeSchedule(spike float64) []float64 {
+	return []float64{0, spike, 0, 0, 0, 0}
+}
+
+func TestSpikeMeasure(t *testing.T) {
+	for _, sc := range spikeScenarios() {
+		t.Run(sc.name(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reportSpike(sc, runSpike(sc))
+			})
+		})
+	}
+}
+
+func spikeScenarios() []scenario {
+	var scs []scenario
+	for seed := uint64(1); seed <= 3; seed++ {
+		for _, r := range []int{2, 30} {
+			for _, k := range []float64{1, 4} {
+				for _, m := range []string{"whole", "split", "auto"} {
+					scs = append(scs, scenario{mode: m, hot: 0.25, churn: k, reads: r, seed: seed})
+				}
+			}
+		}
+	}
+	return scs
+}
+
+func runSpike(sc scenario) []periodResult {
+	c := newMeasuredCache(sc.mode)
+	defer c.Stop()
+	w := newWorkload(sc, c)
+	w.loadHotSet()
+	schedule := spikeSchedule(sc.churn)
+	results := make([]periodResult, 0, len(schedule))
+	for _, churn := range schedule {
+		w.setChurn(churn)
+		results = append(results, w.runPeriod())
+	}
+	return results
+}
+
+func reportSpike(sc scenario, results []periodResult) {
+	schedule := spikeSchedule(sc.churn)
+	for i, pr := range results {
+		missRate := float64(pr.hotMisses) / float64(pr.hotGets)
+		fmt.Printf("SPIKE,%s,%.2f,%.2f,%d,%d,%d,%.2f,%d,%d,%.6f,%d,%d,%d,%d\n",
+			sc.mode, sc.hot, sc.churn, sc.reads, sc.seed, i+1, schedule[i],
+			pr.hotGets, pr.hotMisses, missRate, pr.mode,
+			pr.bytesSize>>20, pr.heapInuse>>20, pr.rss>>20)
 	}
 }
