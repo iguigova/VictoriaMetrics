@@ -55,7 +55,7 @@ const (
 )
 
 // measuredArms are the cache arms newMeasuredCache builds.
-var measuredArms = []string{"whole", "split", "auto"}
+var measuredArms = []string{"whole", "split", "auto", "return", "fill", "return+release", "fill+release"}
 
 // scenario is one run: a schedule of churn against one cache arm.
 type scenario struct {
@@ -103,9 +103,10 @@ func parseScenario(s string) (scenario, error) {
 //	spike     a quiet period, one period of churn, then 4 quiet periods
 //	spikemid  as spike, with the churn starting half a period later
 //
-// A rotation falls within 10s after each period boundary (see
-// expirationWatcher), so spike churns between two rotations and spikemid
-// churns across one.
+// The expiry ticker's period is measureExpire plus a jitter below 10s, drawn
+// once (see expirationWatcher), so the k-th rotation falls up to 10k seconds
+// after the k-th period boundary: spike churns between two rotations and
+// spikemid churns across one.
 func halfPeriodChurn(schedule string, churn float64) ([]float64, error) {
 	switch schedule {
 	case "churn":
@@ -123,13 +124,23 @@ func halfPeriodChurn(schedule string, churn float64) ([]float64, error) {
 // whole starts where a cache stands after a spike moved it to modeWhole.
 // split is modeSplit with the switch to modeWhole disabled.
 // auto is the cache as New builds it, free to switch.
+// return and fill are auto with -cacheReturnToSplit or -cacheRotateOnFill,
+// and a +release suffix adds -cacheReleaseFreeChunks. The flags hold for the
+// whole process, which runs one scenario.
 func newMeasuredCache(arm string) *Cache {
+	arm, *cacheReleaseFreeChunks = strings.CutSuffix(arm, "+release")
 	switch arm {
 	case "whole":
 		return newCacheInternal(newWithAutoCleanup(measureMaxBytes), newWithAutoCleanup(1024), modeWhole, measureMaxBytes, measureExpire)
 	case "split":
 		return newSplitPinned(measureMaxBytes, measureExpire)
 	case "auto":
+		return newWithExpire(measureMaxBytes, measureExpire)
+	case "return":
+		*cacheReturnToSplit = true
+		return newWithExpire(measureMaxBytes, measureExpire)
+	case "fill":
+		*cacheRotateOnFill = true
 		return newWithExpire(measureMaxBytes, measureExpire)
 	}
 	panic(fmt.Sprintf("unknown arm %q", arm))
