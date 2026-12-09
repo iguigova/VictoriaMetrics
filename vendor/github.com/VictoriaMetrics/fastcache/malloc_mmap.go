@@ -48,6 +48,13 @@ func putChunk(chunk []byte) {
 	chunk = chunk[:chunkSize]
 	p := (*[chunkSize]byte)(unsafe.Pointer(&chunk[0]))
 
+	if releaseFreeChunks.Load() {
+		// The chunk is page-aligned, since chunkSize is a multiple of the page size.
+		if err := unix.Madvise(chunk, unix.MADV_DONTNEED); err != nil {
+			panic(fmt.Errorf("cannot release %d bytes via madvise: %s", chunkSize, err))
+		}
+	}
+
 	freeChunksLock.Lock()
 	freeChunks = append(freeChunks, p)
 	freeChunksLock.Unlock()

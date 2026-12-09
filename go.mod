@@ -198,3 +198,5 @@ replace (
 	// https://github.com/prometheus/client_golang/commit/c91329f4779481564ba5ffe46e244e28520e2ae9
 	github.com/prometheus/prometheus => github.com/prometheus/prometheus v0.315.1
 )
+
+replace github.com/VictoriaMetrics/fastcache => ../fastcache
