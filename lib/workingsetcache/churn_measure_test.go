@@ -8,8 +8,11 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime"
+	"runtime/pprof"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,9 +20,28 @@ import (
 	"github.com/VictoriaMetrics/fastcache"
 )
 
-// The measurement compares how well each cache mode keeps a reusable hot set
-// while one-off keys churn through it, at the same maxBytes. Time is virtual,
-// so a 30-minute expire period runs in seconds.
+// TestMeasure runs the one scenario MEASURE_SCENARIO names against one cache
+// arm, at maxBytes measureMaxBytes, and prints one PERIOD line per expire
+// period: hot misses, mode and memory. A hot set is read repeatedly while new
+// keys churn through the cache. Time is virtual, so a 30-minute period runs in
+// seconds, and timing is not measured.
+//
+//	MEASURE_SCENARIO="<schedule> <arm> <hot> <churn> <reads> <seed>"
+//	MEASURE_HEAP_PROFILE=<file>  optional: a heap profile after the last period
+//
+// schedule is one of halfPeriodChurn's and arm one of newMeasuredCache's. hot
+// is the hot set's size and churn the bytes of new keys per period, both as a
+// fraction of maxBytes; reads is the reads of each hot key per period.
+func TestMeasure(t *testing.T) {
+	sc, err := parseScenario(os.Getenv("MEASURE_SCENARIO"))
+	if err != nil {
+		t.Fatalf("MEASURE_SCENARIO: %s", err)
+	}
+	profile := os.Getenv("MEASURE_HEAP_PROFILE")
+	synctest.Test(t, func(t *testing.T) {
+		report(sc, runScenario(t, sc, profile))
+	})
+}
 
 const (
 	measureMaxBytes = 256 * 1024 * 1024
@@ -29,87 +51,71 @@ const (
 	measureExpire   = 30 * time.Minute
 	measureStep     = time.Second
 	stepsPerPeriod  = int(measureExpire / measureStep)
-	warmupPeriods   = 1
-	measuredPeriods = 3
+	stepsPerHalf    = stepsPerPeriod / 2
 )
 
-// scenario is one workload: a hot set read repeatedly and a stream of new keys.
+// measuredArms are the cache arms newMeasuredCache builds.
+var measuredArms = []string{"whole", "split", "auto"}
+
+// scenario is one run: a schedule of churn against one cache arm.
 type scenario struct {
-	mode  string
-	hot   float64 // hot set size as a fraction of maxBytes
-	churn float64 // bytes of new keys per expire period as a fraction of maxBytes
-	reads int     // reads of each hot key per expire period
-	seed  uint64
+	schedule string
+	arm      string
+	hot      float64
+	churn    float64
+	reads    int
+	seed     uint64
+	halves   []float64 // churn of each half period, from halfPeriodChurn
 }
 
-// periodResult is what one expire period measured.
-type periodResult struct {
-	hotGets   int
-	hotMisses int
-	mode      uint64
-	bytesSize uint64
-	heapInuse uint64
-	rss       uint64
+func parseScenario(s string) (scenario, error) {
+	f := strings.Fields(s)
+	if len(f) != 6 {
+		return scenario{}, fmt.Errorf("want <schedule> <arm> <hot> <churn> <reads> <seed>; got %q", s)
+	}
+	sc := scenario{schedule: f[0], arm: f[1]}
+	var err error
+	if sc.hot, err = strconv.ParseFloat(f[2], 64); err != nil || sc.hot <= 0 || sc.hot >= 1 {
+		return scenario{}, fmt.Errorf("hot %q: want a fraction in (0, 1)", f[2])
+	}
+	if sc.churn, err = strconv.ParseFloat(f[3], 64); err != nil || sc.churn < 0 {
+		return scenario{}, fmt.Errorf("churn %q: want a number >= 0", f[3])
+	}
+	if sc.reads, err = strconv.Atoi(f[4]); err != nil || sc.reads <= 0 {
+		return scenario{}, fmt.Errorf("reads %q: want an integer > 0", f[4])
+	}
+	if sc.seed, err = strconv.ParseUint(f[5], 10, 64); err != nil {
+		return scenario{}, fmt.Errorf("seed %q: want an unsigned integer", f[5])
+	}
+	if !slices.Contains(measuredArms, sc.arm) {
+		return scenario{}, fmt.Errorf("arm %q: want one of %s", sc.arm, strings.Join(measuredArms, ", "))
+	}
+	if sc.halves, err = halfPeriodChurn(sc.schedule, sc.churn); err != nil {
+		return scenario{}, err
+	}
+	return sc, nil
 }
 
-func TestChurnMeasure(t *testing.T) {
-	for _, sc := range scenariosFromEnv(t) {
-		t.Run(sc.name(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				reportScenario(sc, runScenario(sc))
-			})
-		})
+// halfPeriodChurn is the churn of each half period of a schedule, in periods
+// of the cache's expire duration:
+//
+//	churn     4 periods of steady churn; the first is warm-up
+//	spike     a quiet period, one period of churn, then 4 quiet periods
+//	spikemid  as spike, with the churn starting half a period later
+//
+// A rotation falls within 10s after each period boundary (see
+// expirationWatcher), so spike churns between two rotations and spikemid
+// churns across one.
+func halfPeriodChurn(schedule string, churn float64) ([]float64, error) {
+	switch schedule {
+	case "churn":
+		return slices.Repeat([]float64{churn}, 8), nil
+	case "spike":
+		return []float64{0, 0, churn, churn, 0, 0, 0, 0, 0, 0, 0, 0}, nil
+	case "spikemid":
+		return []float64{0, 0, 0, churn, churn, 0, 0, 0, 0, 0, 0, 0}, nil
 	}
-}
-
-func scenariosFromEnv(t *testing.T) []scenario {
-	t.Helper()
-	modes := []string{"whole", "split", "auto"}
-	churns := []float64{0, 0.25, 0.5, 1, 2, 4}
-	reads := []int{2, 30}
-	seeds := envInt(t, "CHURN_SEEDS", 1)
-	hot := envFloat(t, "CHURN_HOT", 0.25)
-	var scs []scenario
-	for seed := range seeds {
-		for _, r := range reads {
-			for _, k := range churns {
-				for _, m := range modes {
-					scs = append(scs, scenario{mode: m, hot: hot, churn: k, reads: r, seed: uint64(seed + 1)})
-				}
-			}
-		}
-	}
-	return scs
-}
-
-func envInt(t *testing.T, name string, def int) int {
-	t.Helper()
-	s := os.Getenv(name)
-	if s == "" {
-		return def
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		t.Fatalf("cannot parse %s=%q: %s", name, s, err)
-	}
-	return n
-}
-
-func envFloat(t *testing.T, name string, def float64) float64 {
-	t.Helper()
-	s := os.Getenv(name)
-	if s == "" {
-		return def
-	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		t.Fatalf("cannot parse %s=%q: %s", name, s, err)
-	}
-	return f
-}
-
-func (sc scenario) name() string {
-	return fmt.Sprintf("%s/hot=%.2f/churn=%.2f/reads=%d/seed=%d", sc.mode, sc.hot, sc.churn, sc.reads, sc.seed)
+	return nil, fmt.Errorf("schedule %q: want churn, spike or spikemid", schedule)
 }
 
 // newMeasuredCache builds the cache under test.
@@ -117,8 +123,8 @@ func (sc scenario) name() string {
 // whole starts where a cache stands after a spike moved it to modeWhole.
 // split is modeSplit with the switch to modeWhole disabled.
 // auto is the cache as New builds it, free to switch.
-func newMeasuredCache(mode string) *Cache {
-	switch mode {
+func newMeasuredCache(arm string) *Cache {
+	switch arm {
 	case "whole":
 		return newCacheInternal(newWithAutoCleanup(measureMaxBytes), newWithAutoCleanup(1024), modeWhole, measureMaxBytes, measureExpire)
 	case "split":
@@ -126,7 +132,7 @@ func newMeasuredCache(mode string) *Cache {
 	case "auto":
 		return newWithExpire(measureMaxBytes, measureExpire)
 	}
-	panic(fmt.Sprintf("unknown mode %q", mode))
+	panic(fmt.Sprintf("unknown arm %q", arm))
 }
 
 // newSplitPinned runs every watcher but cacheSizeWatcher, so the cache never leaves modeSplit.
@@ -140,6 +146,40 @@ func newSplitPinned(maxBytes int, expire time.Duration) *Cache {
 	c.wg.Go(func() { c.expirationWatcher(expire) })
 	c.wg.Go(c.prevCacheWatcher)
 	return &c
+}
+
+// periodResult is what one expire period measured. Memory is read at the end
+// of the period, after a collection; rssAnonPeak is the largest RssAnon seen
+// at any step of the period.
+type periodResult struct {
+	churn       float64 // bytes of new keys this period, as a fraction of maxBytes
+	hotGets     int
+	hotMisses   int
+	mode        uint64
+	switches    int // mode changes seen between steps
+	bytesSize   uint64
+	entries     uint64
+	heapInuse   uint64
+	rssAnon     uint64
+	rssAnonPeak uint64
+	minFaults   int64
+}
+
+// runScenario runs every period of the schedule and, when profile names a
+// file, writes a heap profile there while the cache is still live.
+func runScenario(t *testing.T, sc scenario, profile string) []periodResult {
+	c := newMeasuredCache(sc.arm)
+	defer c.Stop()
+	w := newWorkload(sc, c)
+	w.loadHotSet()
+	results := make([]periodResult, 0, len(sc.halves)/2)
+	for i := 0; i < len(sc.halves); i += 2 {
+		results = append(results, w.runPeriod(sc.halves[i], sc.halves[i+1]))
+	}
+	if profile != "" {
+		writeHeapProfile(t, profile)
+	}
+	return results
 }
 
 // workload drives one scenario against one cache.
@@ -157,7 +197,7 @@ type workload struct {
 
 func newWorkload(sc scenario, c *Cache) *workload {
 	hotKeys := uint64(sc.hot * measureMaxBytes / measureEntryLen)
-	w := &workload{
+	return &workload{
 		c:          c,
 		rng:        rand.New(rand.NewPCG(sc.seed, 0)),
 		hotKeys:    hotKeys,
@@ -165,20 +205,6 @@ func newWorkload(sc scenario, c *Cache) *workload {
 		key:        make([]byte, measureKeyLen),
 		value:      make([]byte, measureValueLen),
 	}
-	w.setChurn(sc.churn)
-	return w
-}
-
-func runScenario(sc scenario) []periodResult {
-	c := newMeasuredCache(sc.mode)
-	defer c.Stop()
-	w := newWorkload(sc, c)
-	w.loadHotSet()
-	results := make([]periodResult, 0, warmupPeriods+measuredPeriods)
-	for range warmupPeriods + measuredPeriods {
-		results = append(results, w.runPeriod())
-	}
-	return results[warmupPeriods:]
 }
 
 func (w *workload) loadHotSet() {
@@ -187,18 +213,33 @@ func (w *workload) loadHotSet() {
 	}
 }
 
-func (w *workload) runPeriod() periodResult {
-	var pr periodResult
-	for range stepsPerPeriod {
-		pr.hotMisses += w.readHot()
-		w.writeNew()
-		time.Sleep(measureStep)
+// runPeriod runs one expire period, each half at its own churn.
+func (w *workload) runPeriod(firstHalf, secondHalf float64) periodResult {
+	pr := periodResult{churn: (firstHalf + secondHalf) / 2}
+	faults := minorFaults()
+	mode := w.c.Mode()
+	for _, churn := range []float64{firstHalf, secondHalf} {
+		w.setChurn(churn)
+		for range stepsPerHalf {
+			pr.hotMisses += w.readHot()
+			w.writeNew()
+			time.Sleep(measureStep)
+			if m := w.c.Mode(); m != mode {
+				pr.switches++
+				mode = m
+			}
+			pr.rssAnonPeak = max(pr.rssAnonPeak, rssAnon())
+		}
 	}
 	pr.hotGets = w.hotPerStep * stepsPerPeriod
-	pr.mode = w.c.Mode()
-	pr.bytesSize = cacheBytes(w.c)
+	pr.mode = mode
+	var cs fastcache.Stats
+	w.c.UpdateStats(&cs)
+	pr.bytesSize = cs.BytesSize
+	pr.entries = cs.EntriesCount
 	pr.heapInuse = heapInuse()
-	pr.rss = processRSS()
+	pr.rssAnon = rssAnon()
+	pr.minFaults = minorFaults() - faults
 	return pr
 }
 
@@ -224,6 +265,7 @@ func (w *workload) writeNew() {
 	}
 }
 
+// setChurn sets the new keys per step for churn bytes per period, as a fraction of maxBytes.
 func (w *workload) setChurn(churn float64) {
 	w.newPerStep = int(churn*measureMaxBytes/measureEntryLen) / stepsPerPeriod
 }
@@ -232,12 +274,6 @@ func (w *workload) keyFor(kind byte, i uint64) []byte {
 	w.key[0] = kind
 	binary.BigEndian.PutUint64(w.key[1:], i)
 	return w.key
-}
-
-func cacheBytes(c *Cache) uint64 {
-	var cs fastcache.Stats
-	c.UpdateStats(&cs)
-	return cs.BytesSize
 }
 
 // heapInuse is the Go heap in use after a collection; fastcache chunks live
@@ -249,88 +285,58 @@ func heapInuse() uint64 {
 	return ms.HeapInuse
 }
 
-// processRSS is the process's resident memory, read from /proc/self/status.
-func processRSS() uint64 {
+// rssAnon is the process's resident anonymous memory, read from
+// /proc/self/status: the Go heap and fastcache's chunks, without file pages.
+func rssAnon() uint64 {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		panic(fmt.Sprintf("cannot read /proc/self/status: %s", err))
 	}
 	for line := range strings.Lines(string(data)) {
-		kb, ok := strings.CutPrefix(line, "VmRSS:")
+		kb, ok := strings.CutPrefix(line, "RssAnon:")
 		if !ok {
 			continue
 		}
 		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(kb), " kB"), 10, 64)
 		if err != nil {
-			panic(fmt.Sprintf("cannot parse VmRSS line %q: %s", line, err))
+			panic(fmt.Sprintf("cannot parse RssAnon line %q: %s", line, err))
 		}
 		return n * 1024
 	}
-	panic("no VmRSS line in /proc/self/status")
+	panic("no RssAnon line in /proc/self/status")
 }
 
-func reportScenario(sc scenario, results []periodResult) {
+// minorFaults is the process's minor page faults so far: each is a page
+// touched for the first time, or again after its memory was returned.
+func minorFaults() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		panic(fmt.Sprintf("cannot read rusage: %s", err))
+	}
+	return ru.Minflt
+}
+
+func writeHeapProfile(t *testing.T, path string) {
+	runtime.GC()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("cannot create the heap profile: %s", err)
+	}
+	if err := pprof.WriteHeapProfile(f); err != nil {
+		t.Fatalf("cannot write the heap profile: %s", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("cannot close the heap profile: %s", err)
+	}
+}
+
+// report prints a header naming the columns, then one line per period.
+func report(sc scenario, results []periodResult) {
+	fmt.Println("COLUMNS,schedule,arm,hot,churn,reads,seed,period,period_churn,hot_gets,hot_misses,mode,switches,bytes_size,entries,heap_inuse,rss_anon,rss_anon_peak,min_faults")
 	for i, pr := range results {
-		missRate := float64(pr.hotMisses) / float64(pr.hotGets)
-		fmt.Printf("RESULT,%s,%.2f,%.2f,%d,%d,%d,%d,%d,%.6f,%d,%d\n",
-			sc.mode, sc.hot, sc.churn, sc.reads, sc.seed, i+1,
-			pr.hotGets, pr.hotMisses, missRate, pr.mode, pr.bytesSize>>20)
-	}
-}
-
-// The spike measurement follows the issue's scenario: a quiet period, one
-// period of churn, then quiet periods, reporting memory beside the miss rate.
-
-// spikeSchedule is the churn of each period for a spike of the given size.
-func spikeSchedule(spike float64) []float64 {
-	return []float64{0, spike, 0, 0, 0, 0}
-}
-
-func TestSpikeMeasure(t *testing.T) {
-	for _, sc := range spikeScenarios() {
-		t.Run(sc.name(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				reportSpike(sc, runSpike(sc))
-			})
-		})
-	}
-}
-
-func spikeScenarios() []scenario {
-	var scs []scenario
-	for seed := uint64(1); seed <= 3; seed++ {
-		for _, r := range []int{2, 30} {
-			for _, k := range []float64{1, 4} {
-				for _, m := range []string{"whole", "split", "auto"} {
-					scs = append(scs, scenario{mode: m, hot: 0.25, churn: k, reads: r, seed: seed})
-				}
-			}
-		}
-	}
-	return scs
-}
-
-func runSpike(sc scenario) []periodResult {
-	c := newMeasuredCache(sc.mode)
-	defer c.Stop()
-	w := newWorkload(sc, c)
-	w.loadHotSet()
-	schedule := spikeSchedule(sc.churn)
-	results := make([]periodResult, 0, len(schedule))
-	for _, churn := range schedule {
-		w.setChurn(churn)
-		results = append(results, w.runPeriod())
-	}
-	return results
-}
-
-func reportSpike(sc scenario, results []periodResult) {
-	schedule := spikeSchedule(sc.churn)
-	for i, pr := range results {
-		missRate := float64(pr.hotMisses) / float64(pr.hotGets)
-		fmt.Printf("SPIKE,%s,%.2f,%.2f,%d,%d,%d,%.2f,%d,%d,%.6f,%d,%d,%d,%d\n",
-			sc.mode, sc.hot, sc.churn, sc.reads, sc.seed, i+1, schedule[i],
-			pr.hotGets, pr.hotMisses, missRate, pr.mode,
-			pr.bytesSize>>20, pr.heapInuse>>20, pr.rss>>20)
+		fmt.Printf("PERIOD,%s,%s,%.2f,%.2f,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+			sc.schedule, sc.arm, sc.hot, sc.churn, sc.reads, sc.seed, i+1, pr.churn,
+			pr.hotGets, pr.hotMisses, pr.mode, pr.switches, pr.bytesSize, pr.entries,
+			pr.heapInuse, pr.rssAnon, pr.rssAnonPeak, pr.minFaults)
 	}
 }
